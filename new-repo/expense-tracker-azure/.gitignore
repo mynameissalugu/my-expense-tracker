@@ -1,0 +1,13 @@
+# Secrets: never commit
+local.settings.json
+params.json
+outputs.json
+creds.json
+*.pem
+
+# Python / tooling
+__pycache__/
+*.pyc
+.venv/
+.python_packages/
+.ruff_cache/

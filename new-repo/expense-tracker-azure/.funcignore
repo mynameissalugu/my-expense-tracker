@@ -1,0 +1,14 @@
+.git
+.github
+.gitignore
+.venv
+.ruff_cache
+__pycache__
+infra
+docs
+README.md
+LICENSE
+ruff.toml
+local.settings.json
+params.json
+*.md

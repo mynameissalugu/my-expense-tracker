@@ -1,0 +1,5 @@
+azure-functions
+gspread
+google-auth
+requests
+tzdata
