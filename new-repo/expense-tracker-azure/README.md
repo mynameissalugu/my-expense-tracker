@@ -15,7 +15,8 @@ Serverless on Azure Functions, defined in Bicep, deployed (and destroyed) from G
 </div>
 
 > This is the Azure port of [expense-tracker-aws](https://github.com/mynameissalugu/expense-tracker-aws).
-> Same bot, same behavior, different cloud. It is Stage 1 of a hands-on Azure learning path
+> Same bot, same behavior, different cloud. It is a hands-on Azure learning path: **Stage 1**
+> runs on Azure Functions, **Stage 2** runs the same code in a container on Azure Container Apps
 > (see [Roadmap](#-roadmap)).
 
 ---
@@ -27,6 +28,7 @@ Serverless on Azure Functions, defined in Bicep, deployed (and destroyed) from G
 - [AWS to Azure mapping](#-aws-to-azure-mapping)
 - [Project structure](#-project-structure)
 - [Setup](#-setup)
+- [Stage 2: containers](#-stage-2-containers)
 - [Configuration](#%EF%B8%8F-configuration)
 - [Usage examples](#-usage-examples)
 - [Security](#-security)
@@ -95,20 +97,26 @@ so they are predictable and never invented by the model.
 
 ```
 expense-tracker-azure/
-├── function_app.py            # Azure Functions entry point (/api/telegram, /api/health)
-├── expense_core.py            # bot logic: parsing, dates, tabs, Google Sheets, Telegram
-├── requirements.txt
+├── function_app.py            # Stage 1: Azure Functions entry point (/api/telegram, /api/health)
+├── container_app.py           # Stage 2: FastAPI web server (/telegram, /health)
+├── expense_core.py            # bot logic shared by both: parsing, dates, tabs, Sheets, Telegram
+├── Dockerfile                 # Stage 2: container image
+├── requirements.txt           # Stage 1 dependencies
+├── requirements-container.txt # Stage 2 dependencies
 ├── host.json
 ├── .funcignore                # files left out of the deployment package
 ├── infra/
-│   └── main.bicep             # all Azure resources
+│   ├── main.bicep             # Stage 1: Functions, Key Vault, storage, monitoring
+│   └── containerapp.bicep     # Stage 2: ACR, Container Apps, Key Vault, monitoring
 ├── .github/
 │   ├── dependabot.yml         # weekly updates for Actions and pip packages
 │   └── workflows/
-│       ├── deploy.yml         # manual "deploy" / "destroy"
-│       └── ci.yml             # lint, syntax check, Bicep build + lint
+│       ├── deploy.yml                 # Stage 1: manual "deploy" / "destroy"
+│       ├── deploy-containerapp.yml    # Stage 2: build, push, deploy / destroy
+│       └── ci.yml                     # lint, syntax, Bicep build + lint, docker build
 ├── docs/
 │   ├── azure-setup.md         # one-time Azure setup
+│   ├── containers.md          # Stage 2 guide, exercises, troubleshooting
 │   └── operations.md          # runbook, KQL queries, incident playbooks
 ├── ruff.toml
 ├── .gitignore
@@ -160,6 +168,23 @@ waits for `/api/health`, and registers the Telegram webhook. Then message your b
 
 It removes the webhook, deletes the resource group, and purges the soft-deleted Key Vault
 and Log Analytics workspace so a later deploy starts clean.
+
+---
+
+## 🐳 Stage 2: containers
+
+The same bot packaged as a Docker image, stored in **Azure Container Registry**, and run on
+**Azure Container Apps** with a managed identity pulling the image and reading secrets from
+Key Vault. The pipeline builds the image, pushes it, and deploys in two phases.
+
+1. Do the one-time additions in [docs/containers.md](docs/containers.md) (a GitHub variable with the
+   pipeline's object ID, and two resource providers).
+2. **Actions → Deploy or destroy (Container Apps) → Run workflow → `deploy`.**
+3. Send your bot a message. Use **destroy** when you are done.
+
+A bot has only one webhook, so deploying Stage 2 repoints the bot away from Stage 1.
+The guide also covers running the container locally, KQL for container logs, and exercises
+(scale to zero, revisions, breaking things on purpose).
 
 ---
 
@@ -276,7 +301,7 @@ A previous destroy left a soft-deleted vault. Run
 ## 🗺️ Roadmap
 
 1. ✅ **Stage 1:** Azure Functions + Bicep + Key Vault + managed identity + Application Insights (this repo)
-2. ⬜ **Stage 2:** containerize the bot, push to Azure Container Registry, run on Azure Container Apps
+2. ✅ **Stage 2:** containerize the bot, push to Azure Container Registry, run on Azure Container Apps ([guide](docs/containers.md))
 3. ⬜ **Stage 3:** run it on AKS with a Helm chart, Flux CD (GitOps), ingress, Prometheus and Grafana
 4. ⬜ **Stage 4:** break it on purpose, troubleshoot with KQL and `kubectl`, and write runbooks
 

@@ -11,3 +11,7 @@ __pycache__/
 .venv/
 .python_packages/
 .ruff_cache/
+
+# Local container testing
+container.env
+*.env

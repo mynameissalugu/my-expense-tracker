@@ -12,3 +12,8 @@ ruff.toml
 local.settings.json
 params.json
 *.md
+Dockerfile
+.dockerignore
+container_app.py
+requirements-container.txt
+container.env

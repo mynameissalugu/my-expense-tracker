@@ -12,8 +12,12 @@ jobs:
           python-version: "3.11"
       - run: pip install ruff
       - run: ruff check .
-      - run: python -m py_compile function_app.py expense_core.py
+      - run: python -m py_compile function_app.py expense_core.py container_app.py
       - name: Validate Bicep
         run: |
-          az bicep build --file infra/main.bicep --stdout > /dev/null
-          az bicep lint --file infra/main.bicep
+          for f in infra/main.bicep infra/containerapp.bicep; do
+            az bicep build --file "$f" --stdout > /dev/null
+            az bicep lint --file "$f"
+          done
+      - name: Build the container image
+        run: docker build --tag expense-bot:ci .

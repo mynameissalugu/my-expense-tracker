@@ -1,0 +1,16 @@
+.git
+.github
+.venv
+__pycache__
+*.pyc
+.ruff_cache
+infra
+docs
+*.md
+function_app.py
+host.json
+.funcignore
+requirements.txt
+params.json
+outputs.json
+local.settings.json

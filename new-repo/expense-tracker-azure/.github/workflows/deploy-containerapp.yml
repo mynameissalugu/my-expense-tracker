@@ -1,0 +1,193 @@
+name: Deploy or destroy (Container Apps)
+
+# Manual only: Actions tab -> "Deploy or destroy (Container Apps)" -> Run workflow
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "What to do"
+        type: choice
+        options:
+          - deploy
+          - destroy
+        default: deploy
+
+permissions:
+  id-token: write      # OIDC login to Azure (no stored passwords)
+  contents: read
+
+concurrency:
+  group: azure-expense-bot-aca
+  cancel-in-progress: false
+
+env:
+  RESOURCE_GROUP: ${{ vars.ACA_RESOURCE_GROUP || 'rg-expense-bot-aca' }}
+  LOCATION: ${{ vars.AZURE_LOCATION || 'westeurope' }}
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to Azure (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      # ---------------- DEPLOY ----------------
+      - name: Check required settings
+        if: inputs.action == 'deploy'
+        run: |
+          if [ -z "${{ vars.AZURE_SP_OBJECT_ID }}" ]; then
+            echo "Repository variable AZURE_SP_OBJECT_ID is missing."
+            echo "It is the object ID of the pipeline service principal (see docs/containers.md, step 1)."
+            exit 1
+          fi
+
+      - name: Create resource group
+        if: inputs.action == 'deploy'
+        run: az group create --name "$RESOURCE_GROUP" --location "$LOCATION" --output none
+
+      - name: Write parameters file
+        if: inputs.action == 'deploy'
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GOOGLE_CREDS_JSON: ${{ secrets.GOOGLE_CREDS_JSON }}
+          ALLOWED_USER_ID: ${{ secrets.ALLOWED_USER_ID }}
+          SHEET_ID: ${{ secrets.SHEET_ID }}
+          SP_OBJECT_ID: ${{ vars.AZURE_SP_OBJECT_ID }}
+        run: |
+          # jq escapes every value safely (the Google key is multi-line JSON)
+          jq -n \
+            --arg botToken "$BOT_TOKEN" \
+            --arg webhookSecret "$WEBHOOK_SECRET" \
+            --arg geminiApiKey "$GEMINI_API_KEY" \
+            --arg googleCredsJson "$GOOGLE_CREDS_JSON" \
+            --arg allowedUserId "$ALLOWED_USER_ID" \
+            --arg sheetId "$SHEET_ID" \
+            --arg pusher "$SP_OBJECT_ID" \
+            '{
+              "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+              "contentVersion": "1.0.0.0",
+              "parameters": {
+                "botToken":          {"value": $botToken},
+                "webhookSecret":     {"value": $webhookSecret},
+                "geminiApiKey":      {"value": $geminiApiKey},
+                "googleCredsJson":   {"value": $googleCredsJson},
+                "allowedUserId":     {"value": $allowedUserId},
+                "sheetId":           {"value": $sheetId},
+                "pusherPrincipalId": {"value": $pusher}
+              }
+            }' > params.json
+
+      - name: "Phase 1: registry, identity, vault, environment"
+        id: infra
+        if: inputs.action == 'deploy'
+        run: |
+          az deployment group create \
+            --name expense-aca-infra \
+            --resource-group "$RESOURCE_GROUP" \
+            --template-file infra/containerapp.bicep \
+            --parameters @params.json deployApp=false \
+            --query properties.outputs \
+            --output json > outputs.json
+          echo "registry=$(jq -r .registryName.value outputs.json)" >> "$GITHUB_OUTPUT"
+          echo "server=$(jq -r .registryLoginServer.value outputs.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Build the image
+        if: inputs.action == 'deploy'
+        run: |
+          IMAGE="${{ steps.infra.outputs.server }}/expense-bot:${GITHUB_SHA::7}"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+          docker build --tag "$IMAGE" .
+
+      - name: Push the image to Azure Container Registry
+        if: inputs.action == 'deploy'
+        run: |
+          # The AcrPush role assigned in phase 1 can take a few minutes to take effect, so retry.
+          pushed=0
+          for i in $(seq 1 10); do
+            if az acr login --name "${{ steps.infra.outputs.registry }}" >/dev/null 2>&1 && docker push "$IMAGE"; then
+              pushed=1
+              break
+            fi
+            echo "Push attempt $i failed (role assignment may still be propagating). Waiting 30s..."
+            sleep 30
+          done
+          [ "$pushed" = 1 ] || { echo "Could not push the image."; exit 1; }
+
+      - name: "Phase 2: Container App"
+        id: app
+        if: inputs.action == 'deploy'
+        run: |
+          az deployment group create \
+            --name expense-aca-app \
+            --resource-group "$RESOURCE_GROUP" \
+            --template-file infra/containerapp.bicep \
+            --parameters @params.json deployApp=true image="$IMAGE" \
+            --query properties.outputs \
+            --output json > outputs.json
+          rm -f params.json
+          echo "fqdn=$(jq -r .appFqdn.value outputs.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for the app to answer
+        if: inputs.action == 'deploy'
+        run: |
+          HOST="${{ steps.app.outputs.fqdn }}"
+          code=000
+          for i in $(seq 1 20); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' "https://${HOST}/health" || true)
+            [ "$code" = "200" ] && break
+            echo "attempt $i: HTTP $code, waiting..."
+            sleep 15
+          done
+          [ "$code" = "200" ] || { echo "Health check failed (last HTTP $code)"; exit 1; }
+          echo "App is healthy."
+
+      - name: Point Telegram at the container app
+        if: inputs.action == 'deploy'
+        run: |
+          curl -sS "https://api.telegram.org/bot${{ secrets.BOT_TOKEN }}/setWebhook" \
+            --data-urlencode "url=https://${{ steps.app.outputs.fqdn }}/telegram" \
+            --data-urlencode "secret_token=${{ secrets.WEBHOOK_SECRET }}" \
+            -d drop_pending_updates=true
+
+      # ---------------- DESTROY ----------------
+      - name: Remove Telegram webhook
+        if: inputs.action == 'destroy'
+        run: |
+          curl -sS "https://api.telegram.org/bot${{ secrets.BOT_TOKEN }}/deleteWebhook" \
+            -d drop_pending_updates=true
+
+      - name: Delete resource group and purge soft-deleted items
+        if: inputs.action == 'destroy'
+        run: |
+          if [ "$(az group exists --name "$RESOURCE_GROUP")" != "true" ]; then
+            echo "Resource group $RESOURCE_GROUP does not exist. Nothing to delete."
+            exit 0
+          fi
+
+          # Look these up before the group disappears
+          KV=$(az keyvault list --resource-group "$RESOURCE_GROUP" --query "[0].name" -o tsv || true)
+          WS=$(az monitor log-analytics workspace list --resource-group "$RESOURCE_GROUP" --query "[0].name" -o tsv || true)
+          LOC=$(az group show --name "$RESOURCE_GROUP" --query location -o tsv)
+
+          # Force-delete the workspace so its name is free again (otherwise it is soft-deleted for 14 days)
+          if [ -n "$WS" ]; then
+            az monitor log-analytics workspace delete --resource-group "$RESOURCE_GROUP" \
+              --workspace-name "$WS" --force true --yes
+          fi
+
+          az group delete --name "$RESOURCE_GROUP" --yes
+
+          # Purge the vault so a later deploy can recreate it
+          if [ -n "$KV" ]; then
+            az keyvault purge --name "$KV" --location "$LOC" \
+              || echo "Purge failed. Run manually: az keyvault purge --name $KV --location $LOC"
+          fi
+          echo "Destroyed."
